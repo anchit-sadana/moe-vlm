@@ -1,7 +1,6 @@
 import unittest
 
 import torch
-
 from src.data.tokenizers import CharacterTokenizer
 
 
@@ -42,9 +41,7 @@ class CharacterEncoderTest(unittest.TestCase):
         encoder = CharacterTokenizer.from_text("abc")
 
         self.assertEqual(
-            encoder.decode(
-                torch.tensor([0, 4, 2, 3, 1]), skip_special_tokens=False
-            ),
+            encoder.decode(torch.tensor([0, 4, 2, 3, 1]), skip_special_tokens=False),
             "<bos>cab<eos>",
         )
 
@@ -57,9 +54,7 @@ class CharacterEncoderTest(unittest.TestCase):
     def test_unfrozen_encoder_adds_unknown_characters(self) -> None:
         encoder = CharacterTokenizer("abc", frozen=False)
 
-        torch.testing.assert_close(
-            encoder.encode("z"), torch.tensor([5], dtype=torch.long)
-        )
+        torch.testing.assert_close(encoder.encode("z"), torch.tensor([5], dtype=torch.long))
         self.assertEqual(encoder.decode(torch.tensor([5])), "z")
 
     def test_decode_rejects_invalid_token_ids(self) -> None:

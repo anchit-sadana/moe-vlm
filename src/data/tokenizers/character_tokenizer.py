@@ -67,9 +67,7 @@ class CharacterTokenizer(Tokenizer):
     def add_characters(self, characters: Iterable[str]) -> None:
         for character in characters:
             if len(character) != 1:
-                raise ValueError(
-                    "CharacterEncoder vocabulary entries must be single characters"
-                )
+                raise ValueError("CharacterEncoder vocabulary entries must be single characters")
             if character in {self.bos_token, self.eos_token}:
                 raise ValueError("Special tokens cannot be added as regular characters")
             if character not in self._char_to_id:
@@ -94,9 +92,7 @@ class CharacterTokenizer(Tokenizer):
         for character in input_str:
             if character not in self._char_to_id:
                 if self.frozen:
-                    raise ValueError(
-                        f"Character {character!r} is not in the vocabulary"
-                    )
+                    raise ValueError(f"Character {character!r} is not in the vocabulary")
                 self.add_characters(character)
             encoded.append(self._char_to_id[character])
 
