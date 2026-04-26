@@ -1,0 +1,7 @@
+
+vocab_size: 128           # character-level tokenizer
+context_length: 128
+n_layers: 4
+d_model: 128
+n_heads: 4
+mlp_hidden_dim: 512
