@@ -1,18 +1,11 @@
-import abc
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
+
+import torch
+
+from .tokenizer import Tokenizer
 
 
-class Encoder(abc.ABC):
-    @abc.abstractmethod
-    def encode(self, input_str: str) -> Sequence[int]:
-        """Convert text into token ids."""
-
-    @abc.abstractmethod
-    def decode(self, encoded_sequence: Sequence[int]) -> str:
-        """Convert token ids back into text."""
-
-
-class CharacterEncoder(Encoder):
+class CharacterTokenizer(Tokenizer):
     def __init__(
         self,
         vocabulary: Iterable[str] | None = None,
@@ -61,7 +54,7 @@ class CharacterEncoder(Encoder):
         bos_token: str = "<bos>",
         eos_token: str = "<eos>",
         frozen: bool = True,
-    ) -> "CharacterEncoder":
+    ) -> "CharacterTokenizer":
         return cls(text, bos_token=bos_token, eos_token=eos_token, frozen=frozen)
 
     def _add_token(self, token: str) -> None:
@@ -74,7 +67,9 @@ class CharacterEncoder(Encoder):
     def add_characters(self, characters: Iterable[str]) -> None:
         for character in characters:
             if len(character) != 1:
-                raise ValueError("CharacterEncoder vocabulary entries must be single characters")
+                raise ValueError(
+                    "CharacterEncoder vocabulary entries must be single characters"
+                )
             if character in {self.bos_token, self.eos_token}:
                 raise ValueError("Special tokens cannot be added as regular characters")
             if character not in self._char_to_id:
@@ -87,7 +82,8 @@ class CharacterEncoder(Encoder):
         *,
         add_bos: bool = False,
         add_eos: bool = False,
-    ) -> list[int]:
+        device: torch.device | str | None = None,
+    ) -> torch.Tensor:
         if not isinstance(input_str, str):
             raise TypeError("input_str must be a string")
 
@@ -98,27 +94,49 @@ class CharacterEncoder(Encoder):
         for character in input_str:
             if character not in self._char_to_id:
                 if self.frozen:
-                    raise ValueError(f"Character {character!r} is not in the vocabulary")
+                    raise ValueError(
+                        f"Character {character!r} is not in the vocabulary"
+                    )
                 self.add_characters(character)
             encoded.append(self._char_to_id[character])
 
         if add_eos:
             encoded.append(self.eos_token_id)
-        return encoded
+        return torch.tensor(encoded, dtype=torch.long, device=device)
 
     def decode(
         self,
-        encoded_sequence: Sequence[int],
+        encoded_sequence: torch.Tensor,
         *,
         skip_special_tokens: bool = True,
     ) -> str:
+        if not isinstance(encoded_sequence, torch.Tensor):
+            raise TypeError("encoded_sequence must be a torch.Tensor")
+        if encoded_sequence.ndim != 1:
+            raise ValueError("encoded_sequence must be a 1D tensor")
+        if encoded_sequence.dtype not in {
+            torch.int8,
+            torch.int16,
+            torch.int32,
+            torch.int64,
+            torch.uint8,
+        }:
+            raise TypeError("encoded_sequence must contain integer token ids")
+
+        encoded_sequence = encoded_sequence.cpu()
+        invalid_mask = (encoded_sequence < 0) | (encoded_sequence >= self.vocab_size)
+        if torch.any(invalid_mask):
+            token_id = int(encoded_sequence[invalid_mask][0].item())
+            raise ValueError(f"Token id {token_id} is not in the vocabulary")
+
+        if skip_special_tokens:
+            special_tokens = torch.tensor(
+                [self.bos_token_id, self.eos_token_id],
+                dtype=encoded_sequence.dtype,
+            )
+            encoded_sequence = encoded_sequence[~torch.isin(encoded_sequence, special_tokens)]
+
         decoded: list[str] = []
-        for token_id in encoded_sequence:
-            if not isinstance(token_id, int):
-                raise TypeError("encoded_sequence must contain integers")
-            if token_id < 0 or token_id >= self.vocab_size:
-                raise ValueError(f"Token id {token_id} is not in the vocabulary")
-            if skip_special_tokens and token_id in {self.bos_token_id, self.eos_token_id}:
-                continue
+        for token_id in encoded_sequence.tolist():
             decoded.append(self._id_to_char[token_id])
         return "".join(decoded)
