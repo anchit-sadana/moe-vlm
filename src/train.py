@@ -9,11 +9,66 @@ import yaml
 from torch.utils.tensorboard import SummaryWriter
 
 if __package__:
-    from .data.tokenizers import CharacterTokenizer
+    from .data.tokenizers import CharacterTokenizer, GPT2_tokenizer
     from .models.transformer import DenseDecoderOnlyGPT, GPTConfig
 else:
-    from data.tokenizers import CharacterTokenizer
+    from data.tokenizers import CharacterTokenizer, GPT2_tokenizer
     from models.transformer import DenseDecoderOnlyGPT, GPTConfig
+
+
+VALID_TOKENIZERS = ("character", "gpt_tokenizer")
+
+
+class GPT2TokenizerAdapter:
+    def __init__(self):
+        self._tokenizer = GPT2_tokenizer
+        self.bos_token_id = self._tokenizer.eot_token
+        self.eos_token_id = self._tokenizer.eot_token
+        self.vocab_size = self._tokenizer.n_vocab
+
+    def encode(
+        self,
+        input_str: str,
+        *,
+        add_bos: bool = False,
+        add_eos: bool = False,
+        device: torch.device | str | None = None,
+    ) -> torch.Tensor:
+        encoded = self._tokenizer.encode(input_str)
+        if add_bos:
+            encoded.insert(0, self.bos_token_id)
+        if add_eos:
+            encoded.append(self.eos_token_id)
+        return torch.tensor(encoded, dtype=torch.long, device=device)
+
+    def decode(
+        self,
+        encoded_sequence: torch.Tensor | list[int],
+        *,
+        skip_special_tokens: bool = True,
+    ) -> str:
+        if isinstance(encoded_sequence, torch.Tensor):
+            encoded_sequence = encoded_sequence.cpu().tolist()
+        if skip_special_tokens:
+            encoded_sequence = [
+                token_id
+                for token_id in encoded_sequence
+                if token_id not in {self.bos_token_id, self.eos_token_id}
+            ]
+        return self._tokenizer.decode(encoded_sequence)
+
+
+TrainingTokenizer = CharacterTokenizer | GPT2TokenizerAdapter
+
+
+def select_tokenizer(name: str, text: str) -> TrainingTokenizer:
+    if name == "character":
+        return CharacterTokenizer.from_text(text)
+    if name == "gpt_tokenizer":
+        return GPT2TokenizerAdapter()
+    raise ValueError(
+        f"unknown tokenizer {name!r}; valid values are: {', '.join(VALID_TOKENIZERS)}"
+    )
 
 
 def load_config(path: str | Path) -> dict:
@@ -65,7 +120,7 @@ def make_batch(
 
 def generate_sample(
     model: DenseDecoderOnlyGPT,
-    tokenizer: CharacterTokenizer,
+    tokenizer: TrainingTokenizer,
     prompt: str,
     max_new_tokens: int,
     temperature: float,
@@ -102,17 +157,18 @@ def train_single_document(
     sample_every: int = 500,
     sample_tokens: int = 200,
     temperature: float = 1.0,
+    tokenizer: str = "character",
     prompt: str = "",
     device: str | None = None,
     tensorboard_log_dir: str | Path | None = None,
-) -> tuple[DenseDecoderOnlyGPT, CharacterTokenizer]:
+) -> tuple[DenseDecoderOnlyGPT, TrainingTokenizer]:
     device = resolve_device(device)
     text = load_text(document_path)
-    tokenizer = CharacterTokenizer.from_text(text)
-    tokens = tokenizer.encode(text, add_bos=True, add_eos=True)
+    tokenizer_obj = select_tokenizer(tokenizer, text)
+    tokens = tokenizer_obj.encode(text, add_bos=True, add_eos=True)
 
     config = GPTConfig(
-        vocab_size=tokenizer.vocab_size,
+        vocab_size=tokenizer_obj.vocab_size,
         context_length=context_length,
         n_layers=n_layers,
         d_model=d_model,
@@ -125,7 +181,7 @@ def train_single_document(
 
     print(f"device: {device}")
     print(f"tokens: {len(tokens)}")
-    print(f"vocab_size: {tokenizer.vocab_size}")
+    print(f"vocab_size: {tokenizer_obj.vocab_size}")
     print(f"config: {asdict(config)}")
 
     writer = SummaryWriter(tensorboard_log_dir) if tensorboard_log_dir else None
@@ -153,7 +209,7 @@ def train_single_document(
             if sample_every > 0 and step > 0 and step % sample_every == 0:
                 sample = generate_sample(
                     model,
-                    tokenizer,
+                    tokenizer_obj,
                     prompt=prompt,
                     max_new_tokens=sample_tokens,
                     temperature=temperature,
@@ -168,7 +224,7 @@ def train_single_document(
         if writer is not None:
             writer.close()
 
-    return model, tokenizer
+    return model, tokenizer_obj
 
 
 def train_from_config(
@@ -176,7 +232,7 @@ def train_from_config(
     *,
     steps: int | None = None,
     device: str | None = None,
-) -> tuple[DenseDecoderOnlyGPT, CharacterTokenizer]:
+) -> tuple[DenseDecoderOnlyGPT, TrainingTokenizer]:
     config_path = Path(config_path)
     config = load_config(config_path)
     model_config = config.get("model", {})
@@ -209,6 +265,7 @@ def train_from_config(
         sample_every=training_config.get("sample_every", 500),
         sample_tokens=training_config.get("sample_tokens", 200),
         temperature=training_config.get("temperature", 1.0),
+        tokenizer=training_config.get("tokenizer", "character"),
         prompt=training_config.get("prompt", ""),
         device=training_config.get("device"),
         tensorboard_log_dir=training_config.get("tensorboard_log_dir"),
