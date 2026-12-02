@@ -1,22 +1,29 @@
 from __future__ import annotations
 
+import hashlib
+import json
+from array import array
 from dataclasses import asdict
 from pathlib import Path
 
 import click
 import torch
 import yaml
+from datasets import load_dataset
 from torch.utils.tensorboard import SummaryWriter
 
 if __package__:
+    from .data.text_dataset import make_dataloader
     from .data.tokenizers import CharacterTokenizer, GPT2TokenizerAdapter
     from .models.transformer import DenseDecoderOnlyGPT, GPTConfig
 else:
+    from data.text_dataset import make_dataloader
     from data.tokenizers import CharacterTokenizer, GPT2TokenizerAdapter
     from models.transformer import DenseDecoderOnlyGPT, GPTConfig
 
 
 VALID_TOKENIZERS = ("character", "gpt_tokenizer")
+VALID_DATASET_TYPES = ("huggingface",)
 
 
 TrainingTokenizer = CharacterTokenizer | GPT2TokenizerAdapter
@@ -47,6 +54,46 @@ def load_text(path: str | Path) -> str:
     return text
 
 
+def load_huggingface_text(dataset_config: dict) -> str:
+    dataset_type = dataset_config.get("type")
+    if dataset_type not in VALID_DATASET_TYPES:
+        raise ValueError(
+            f"unknown dataset type {dataset_type!r}; valid values are: {', '.join(VALID_DATASET_TYPES)}"
+        )
+
+    dataset_name = dataset_config.get("name")
+    if not dataset_name:
+        raise ValueError("dataset.name is required")
+
+    split = dataset_config.get("split", "train")
+    text_column = dataset_config.get("text_column", "text")
+    dataset = load_dataset(dataset_name, split=split)
+
+    column_names = getattr(dataset, "column_names", None)
+    if column_names is not None and text_column not in column_names:
+        raise ValueError(f"dataset text column {text_column!r} was not found")
+
+    texts = []
+    column_seen = column_names is not None
+    for row in dataset:
+        if not isinstance(row, dict):
+            raise ValueError("HuggingFace dataset rows must be mappings")
+        if text_column not in row:
+            raise ValueError(f"dataset text column {text_column!r} was not found")
+        column_seen = True
+        value = row[text_column]
+        if isinstance(value, str) and value:
+            texts.append(value)
+
+    if not column_seen:
+        raise ValueError(f"dataset text column {text_column!r} was not found")
+
+    text = "\n".join(texts)
+    if not text:
+        raise ValueError("dataset produced no non-empty text")
+    return text
+
+
 def resolve_device(device: str | None) -> str:
     if device is None or device == "auto":
         return "cuda" if torch.cuda.is_available() else "cpu"
@@ -57,26 +104,45 @@ def resolve_device(device: str | None) -> str:
     return device
 
 
-def make_batch(
-    tokens: torch.Tensor,
-    batch_size: int,
-    context_length: int,
-    device: torch.device | str,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    if tokens.ndim != 1:
-        raise ValueError("tokens must be a 1D tensor")
-    if len(tokens) <= context_length:
-        raise ValueError("document must contain more tokens than context_length")
-
-    max_start = len(tokens) - context_length - 1
-    start_indices = torch.randint(0, max_start + 1, (batch_size,))
-    x = torch.stack(
-        [tokens[start : start + context_length] for start in start_indices]
-    )
-    y = torch.stack(
-        [tokens[start + 1 : start + context_length + 1] for start in start_indices]
-    )
-    return x.to(device), y.to(device)
+def load_huggingface_tokens(dataset_config: dict) -> tuple[torch.Tensor, GPT2TokenizerAdapter]:
+    """Cache bounded tokenization batches, separating stories with end-of-text."""
+    if dataset_config.get("type") not in VALID_DATASET_TYPES:
+        raise ValueError("dataset.type must be huggingface")
+    name = dataset_config.get("name")
+    if not name:
+        raise ValueError("dataset.name is required")
+    split = dataset_config.get("split", "train")
+    column = dataset_config.get("text_column", "text")
+    tokenizer = GPT2TokenizerAdapter()
+    cache_key = hashlib.sha256(json.dumps([name, split, column, "gpt2-story-eos-v2"]).encode()).hexdigest()
+    cache_dir = Path("runs/tokenized")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_path = cache_dir / f"{cache_key}.bin"
+    if not cache_path.exists():
+        dataset = load_dataset(name, split=split)
+        if column not in dataset.column_names:
+            raise ValueError(f"dataset text column {column!r} was not found")
+        partial = cache_path.with_suffix(".partial")
+        rows_seen = 0
+        tokens_written = 0
+        with partial.open("wb") as output:
+            array("q", [tokenizer.bos_token_id]).tofile(output)
+            for batch in dataset.iter(batch_size=512):
+                texts = [value for value in batch[column] if isinstance(value, str) and value]
+                encoded = tokenizer._tokenizer.encode_batch(texts, num_threads=4) if texts else []
+                for ids in encoded:
+                    ids.append(tokenizer.eos_token_id)
+                    array("q", ids).tofile(output)
+                    tokens_written += len(ids)
+                rows_seen += len(batch[column])
+                if rows_seen % 51200 == 0:
+                    print(f"data prep: {rows_seen:,}/{len(dataset):,} stories | {tokens_written:,} tokens", flush=True)
+            if not tokens_written:
+                raise ValueError("dataset produced no non-empty text")
+        partial.replace(cache_path)
+    token_count = cache_path.stat().st_size // 8
+    print(f"token cache: {cache_path} | {token_count:,} tokens", flush=True)
+    return torch.from_file(str(cache_path), shared=True, size=token_count, dtype=torch.long), tokenizer
 
 
 def generate_sample(
@@ -122,11 +188,82 @@ def train_single_document(
     prompt: str = "",
     device: str | None = None,
     tensorboard_log_dir: str | Path | None = None,
+    num_workers: int = 0,
+    prefetch_factor: int = 2,
 ) -> tuple[DenseDecoderOnlyGPT, TrainingTokenizer]:
     device = resolve_device(device)
     text = load_text(document_path)
-    tokenizer_obj = select_tokenizer(tokenizer, text)
-    tokens = tokenizer_obj.encode(text, add_bos=True, add_eos=True)
+    return train_text(
+        text,
+        steps=steps,
+        batch_size=batch_size,
+        learning_rate=learning_rate,
+        context_length=context_length,
+        n_layers=n_layers,
+        d_model=d_model,
+        n_heads=n_heads,
+        mlp_hidden_dim=mlp_hidden_dim,
+        dropout=dropout,
+        log_every=log_every,
+        sample_every=sample_every,
+        sample_tokens=sample_tokens,
+        temperature=temperature,
+        tokenizer=tokenizer,
+        prompt=prompt,
+        device=device,
+        tensorboard_log_dir=tensorboard_log_dir,
+        tensorboard_config_name="config/document",
+        tensorboard_config_value=str(document_path),
+        num_workers=num_workers,
+        prefetch_factor=prefetch_factor,
+    )
+
+
+def train_text(
+    text: str,
+    *,
+    steps: int = 1000,
+    batch_size: int = 16,
+    learning_rate: float = 3e-4,
+    context_length: int = 64,
+    n_layers: int = 2,
+    d_model: int = 64,
+    n_heads: int = 4,
+    mlp_hidden_dim: int = 256,
+    dropout: float = 0.0,
+    log_every: int = 100,
+    sample_every: int = 500,
+    sample_tokens: int = 200,
+    temperature: float = 1.0,
+    tokenizer: str = "character",
+    prompt: str = "",
+    device: str | None = None,
+    tensorboard_log_dir: str | Path | None = None,
+    tensorboard_config_name: str | None = None,
+    tensorboard_config_value: str | None = None,
+    tokenized_data: tuple[torch.Tensor, TrainingTokenizer] | None = None,
+    num_workers: int = 0,
+    prefetch_factor: int = 2,
+    epochs: int | None = None,
+) -> tuple[DenseDecoderOnlyGPT, TrainingTokenizer]:
+    device = resolve_device(device)
+    if tokenized_data is None:
+        tokenizer_obj = select_tokenizer(tokenizer, text)
+        tokens = tokenizer_obj.encode(text, add_bos=True, add_eos=True)
+    else:
+        tokens, tokenizer_obj = tokenized_data
+
+    use_cuda = torch.device(device).type == "cuda"
+    loader = make_dataloader(
+        tokens,
+        context_length=context_length,
+        batch_size=batch_size,
+        num_batches=steps + 1 if epochs is None else None,
+        epochs=epochs,
+        num_workers=num_workers,
+        prefetch_factor=prefetch_factor,
+        pin_memory=use_cuda,
+    )
 
     config = GPTConfig(
         vocab_size=tokenizer_obj.vocab_size,
@@ -144,16 +281,20 @@ def train_single_document(
     print(f"tokens: {len(tokens)}")
     print(f"vocab_size: {tokenizer_obj.vocab_size}")
     print(f"config: {asdict(config)}")
+    print(f"dataloader: workers={num_workers}, pin_memory={use_cuda}, prefetch_factor={loader.prefetch_factor}")
+    print(f"training batches: {len(loader):,} | epochs: {epochs}")
 
     writer = SummaryWriter(tensorboard_log_dir) if tensorboard_log_dir else None
     if writer is not None:
         writer.add_text("config/model", yaml.safe_dump(asdict(config)), 0)
-        writer.add_text("config/document", str(document_path), 0)
+        if tensorboard_config_name is not None and tensorboard_config_value is not None:
+            writer.add_text(tensorboard_config_name, tensorboard_config_value, 0)
 
     try:
-        for step in range(steps + 1):
+        for step, (x, y) in enumerate(loader):
             model.train()
-            x, y = make_batch(tokens, batch_size, context_length, device)
+            x = x.to(device, non_blocking=use_cuda)
+            y = y.to(device, non_blocking=use_cuda)
             _, loss = model(x, y)
             if loss is None:
                 raise RuntimeError("expected training loss")
@@ -198,21 +339,40 @@ def train_from_config(
     config = load_config(config_path)
     model_config = config.get("model", {})
     training_config = config.get("training", {})
+    tokenized_data = None
 
+    dataset_config = config.get("dataset")
     document_path = config.get("document")
-    if document_path is None:
-        raise ValueError("config must define a document path")
-    document_path = Path(document_path)
-    if not document_path.is_absolute():
-        document_path = config_path.parent.parent / document_path
+    if dataset_config is not None and document_path is not None:
+        raise ValueError("config must define only one of dataset or document")
+    if dataset_config is not None:
+        if not isinstance(dataset_config, dict):
+            raise ValueError("config dataset must be a mapping")
+        if training_config.get("tokenizer", "character") == "gpt_tokenizer":
+            tokenized_data = load_huggingface_tokens(dataset_config)
+            text = ""
+        else:
+            text = load_huggingface_text(dataset_config)
+        tensorboard_config_name = "config/dataset"
+        tensorboard_config_value = yaml.safe_dump(dataset_config)
+    elif document_path is not None:
+        document_path = Path(document_path)
+        if not document_path.is_absolute():
+            document_path = config_path.parent.parent / document_path
+        text = load_text(document_path)
+        tensorboard_config_name = "config/document"
+        tensorboard_config_value = str(document_path)
+    else:
+        raise ValueError("config must define a dataset or document")
 
     if steps is not None:
         training_config["steps"] = steps
+        training_config.pop("epochs", None)
     if device is not None:
         training_config["device"] = device
 
-    return train_single_document(
-        document_path,
+    return train_text(
+        text,
         steps=training_config.get("steps", 1000),
         batch_size=training_config.get("batch_size", 16),
         learning_rate=training_config.get("learning_rate", 3e-4),
@@ -230,6 +390,12 @@ def train_from_config(
         prompt=training_config.get("prompt", ""),
         device=training_config.get("device"),
         tensorboard_log_dir=training_config.get("tensorboard_log_dir"),
+        tensorboard_config_name=tensorboard_config_name,
+        tensorboard_config_value=tensorboard_config_value,
+        tokenized_data=tokenized_data,
+        num_workers=training_config.get("num_workers", 0),
+        prefetch_factor=training_config.get("prefetch_factor", 2),
+        epochs=training_config.get("epochs"),
     )
 
 

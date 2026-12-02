@@ -30,7 +30,10 @@ class GPTConfig:
     @classmethod
     def from_yaml(cls, path: str | Path) -> GPTConfig:
         with Path(path).open() as config_file:
-            return cls.from_dict(yaml.safe_load(config_file))
+            config = yaml.safe_load(config_file)
+        if isinstance(config, dict) and isinstance(config.get("model"), dict):
+            config = config["model"]
+        return cls.from_dict(config)
 
 
 class FeedForward(nn.Module):

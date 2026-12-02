@@ -1,7 +1,28 @@
+dataset:
+  type: huggingface
+  name: skeskinen/TinyStories-hf
+  split: train
+  text_column: text
 
-vocab_size: 128           # character-level tokenizer
-context_length: 128
-n_layers: 4
-d_model: 128
-n_heads: 4
-mlp_hidden_dim: 512
+model:
+  vocab_size: 128
+  context_length: 128
+  n_layers: 4
+  d_model: 128
+  n_heads: 4
+  mlp_hidden_dim: 512
+
+training:
+  tokenizer: gpt_tokenizer
+  steps: 5000
+  batch_size: 64
+  num_workers: 2
+  prefetch_factor: 2
+  learning_rate: 0.0003
+  log_every: 100
+  sample_every: 500
+  sample_tokens: 800
+  temperature: 0.0
+  prompt: ""
+  device: gpu
+  tensorboard_log_dir: runs/text_tiny
